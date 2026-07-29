@@ -153,6 +153,13 @@ func (i *sdkInjector) injectDotNet(ctx context.Context, inst instrumentationWith
 	i.logger.V(1).Info("injecting DotNet instrumentation into pod", "otelinst-namespace", otelinst.Namespace, "otelinst-name", otelinst.Name)
 
 	runtime := inst.AdditionalAnnotations[annotationDotNetRuntime]
+	// Auto-select the Windows runtime when the workload targets Windows
+	// nodes (via nodeSelector or nodeAffinity on kubernetes.io/os=windows)
+	// and no explicit runtime annotation was supplied. The explicit
+	// annotation always wins.
+	if runtime == "" && isWindowsPod(pod) {
+		runtime = dotNetRuntimeWindows
+	}
 	containers := containersToInstrument(&inst, &pod)
 
 	if len(containers) > 0 {
@@ -166,8 +173,21 @@ func (i *sdkInjector) injectDotNet(ctx context.Context, inst instrumentationWith
 			}
 		}
 
-		pod = injectDotNetSDKToPod(otelinst.Spec.DotNet, pod, containers[0].Name, otelinst.Spec)
-		pod = i.setInitContainerSecurityContext(pod, resolveInitContainerSecurityContext(otelinst.Spec.InitContainerSecurityContext, containers[0].SecurityContext), dotnetInitContainerName)
+		pod = injectDotNetSDKToPod(otelinst.Spec.DotNet, pod, containers[0].Name, otelinst.Spec, runtime)
+		// On Windows we intentionally do not propagate the app container's
+		// Linux-style SecurityContext (runAsUser/runAsGroup/fsGroup) onto
+		// the injected init container — Windows pods use windowsOptions
+		// instead, and copying Linux fields will fail admission on a
+		// Windows node. If the user explicitly set
+		// spec.initContainerSecurityContext on the Instrumentation CR we
+		// honor it as-is (they own the correctness of that value).
+		if runtime == dotNetRuntimeWindows {
+			if otelinst.Spec.InitContainerSecurityContext != nil {
+				pod = i.setInitContainerSecurityContext(pod, otelinst.Spec.InitContainerSecurityContext, dotnetInitContainerName)
+			}
+		} else {
+			pod = i.setInitContainerSecurityContext(pod, resolveInitContainerSecurityContext(otelinst.Spec.InitContainerSecurityContext, containers[0].SecurityContext), dotnetInitContainerName)
+		}
 	}
 
 	return pod

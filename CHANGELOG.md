@@ -2,6 +2,23 @@
 
 <!-- next version -->
 
+### 🚀 New components 🚀
+
+- `auto-instrumentation`: Add Windows worker-node support for .NET
+  auto-instrumentation. The .NET mutator now understands the `win-x64`
+  runtime (via the existing
+  `instrumentation.opentelemetry.io/otel-dotnet-auto-runtime` annotation,
+  or auto-detected when the pod targets `kubernetes.io/os=windows`), emits
+  a Windows-compatible init container that uses `xcopy` to stage the
+  payload onto a shared `emptyDir` at `C:\otel-auto-instrumentation-dotnet`,
+  and sets both the modern `CORECLR_*` and legacy `COR_*` profiler env-var
+  families so the same injection covers .NET (Core) 6+ and .NET Framework
+  4.x workloads. A new `autoinstrumentation/dotnet/Dockerfile.windows`
+  builds a `windows/servercore:ltsc2022`-based init container image that
+  is intended to ship in the same multi-OS manifest list as the existing
+  Linux images. Primary motivation: Azure AKS Windows node pools, where
+  the previous Linux-only init container could not be scheduled.
+
 ## 0.156.0
 
 ### 🧰 Bug fixes 🧰

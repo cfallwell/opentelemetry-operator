@@ -1,0 +1,48 @@
+# Windows auto-instrumentation image for .NET.
+#
+# Ships the OpenTelemetry .NET Auto-Instrumentation Windows payload
+# (win-x64 native CLR profiler DLL, managed assemblies, AdditionalDeps,
+# store, startup hook) under C:\autoinstrumentation. When this image is
+# used as a Kubernetes init container by the OpenTelemetry Operator, the
+# mutating webhook injects an xcopy command that copies this tree onto a
+# shared emptyDir volume the application container mounts at
+# C:\otel-auto-instrumentation-dotnet.
+#
+# Base image is windows/servercore:ltsc2022. Servercore is required (not
+# nanoserver) because this image is designed to instrument .NET Framework
+# 4.x workloads in addition to modern .NET (Core) 6/7/8/9/10. .NET
+# Framework requires the full Windows API surface that only servercore
+# provides.
+#
+# Env vars the operator injects on the target application container:
+#   CORECLR_ENABLE_PROFILING=1
+#   CORECLR_PROFILER={918728DD-259F-4A6A-AC2B-B85E1B658318}
+#   CORECLR_PROFILER_PATH=C:\otel-auto-instrumentation-dotnet\win-x64\OpenTelemetry.AutoInstrumentation.Native.dll
+#   COR_ENABLE_PROFILING=1
+#   COR_PROFILER={918728DD-259F-4A6A-AC2B-B85E1B658318}
+#   COR_PROFILER_PATH=C:\otel-auto-instrumentation-dotnet\win-x64\OpenTelemetry.AutoInstrumentation.Native.dll
+#   DOTNET_ADDITIONAL_DEPS=C:\otel-auto-instrumentation-dotnet\AdditionalDeps
+#   DOTNET_SHARED_STORE=C:\otel-auto-instrumentation-dotnet\store
+#   DOTNET_STARTUP_HOOKS=C:\otel-auto-instrumentation-dotnet\net\OpenTelemetry.AutoInstrumentation.StartupHook.dll
+#   OTEL_DOTNET_AUTO_HOME=C:\otel-auto-instrumentation-dotnet
+
+# escape=`
+
+ARG version
+
+FROM mcr.microsoft.com/windows/servercore:ltsc2022
+
+ARG version
+
+SHELL ["powershell", "-NoProfile", "-Command", "$ErrorActionPreference = 'Stop'; $ProgressPreference = 'SilentlyContinue';"]
+
+WORKDIR C:\autoinstrumentation
+
+RUN Invoke-WebRequest `
+      -Uri ('https://github.com/open-telemetry/opentelemetry-dotnet-instrumentation/releases/download/v{0}/opentelemetry-dotnet-instrumentation-windows.zip' -f $env:version) `
+      -OutFile 'windows.zip' ; `
+    Expand-Archive -Path 'windows.zip' -DestinationPath 'C:\autoinstrumentation' -Force ; `
+    Remove-Item 'windows.zip'
+
+# xcopy is used by the operator-injected init container command; ensure
+# a Command Prompt is available on PATH (present in servercore by default).

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
@@ -531,7 +532,7 @@ func TestInjectDotNetSDK(t *testing.T) {
 					},
 				},
 			},
-			err: errors.New("provided instrumentation.opentelemetry.io/dotnet-runtime annotation value 'not-supported' is not supported"),
+			err: errors.New("provided instrumentation.opentelemetry.io/otel-dotnet-auto-runtime annotation value 'not-supported' is not supported"),
 		},
 		{
 			name:   "inject into init container",
@@ -647,6 +648,114 @@ func TestInjectDotNetSDK(t *testing.T) {
 			}
 			assert.Equal(t, test.expected, pod)
 			assert.Equal(t, test.err, err)
+		})
+	}
+}
+
+// TestInjectDotNetSDKWindows verifies the Windows-specific injection path:
+// - the init container uses xcopy against C:\autoinstrumentation
+// - the shared emptyDir is mounted at C:\otel-auto-instrumentation-dotnet
+// - both CORECLR_* (modern .NET) and COR_* (.NET Framework 4.x) env-var
+//   families are set so the same injected block covers either runtime
+// - all DOTNET_* paths use Windows-style backslashed paths
+func TestInjectDotNetSDKWindows(t *testing.T) {
+	inst := v1alpha1.Instrumentation{
+		Spec: v1alpha1.InstrumentationSpec{
+			DotNet: v1alpha1.DotNet{
+				Image: "ghcr.io/signalfx/splunk-otel-dotnet/splunk-otel-dotnet:vX.Y.Z",
+			},
+		},
+	}
+	pod := corev1.Pod{
+		Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "app"}},
+		},
+	}
+	containers := []*corev1.Container{&pod.Spec.Containers[0]}
+
+	err := injectDotNetSDK(inst.Spec.DotNet, &pod, containers, dotNetRuntimeWindows, inst.Spec)
+	require.NoError(t, err)
+
+	// Init container command must be the Windows xcopy form.
+	require.Len(t, pod.Spec.InitContainers, 1)
+	ic := pod.Spec.InitContainers[0]
+	assert.Equal(t, dotnetInitContainerName, ic.Name)
+	assert.Equal(t, []string{"cmd", "/S", "/C", `xcopy /E /I /Y /Q C:\autoinstrumentation\* C:\otel-auto-instrumentation-dotnet\`}, ic.Command)
+	require.Len(t, ic.VolumeMounts, 1)
+	assert.Equal(t, dotnetInstrMountPathWin, ic.VolumeMounts[0].MountPath)
+
+	// App container mount path must be Windows-style too.
+	require.Len(t, pod.Spec.Containers[0].VolumeMounts, 1)
+	assert.Equal(t, dotnetInstrMountPathWin, pod.Spec.Containers[0].VolumeMounts[0].MountPath)
+
+	// Env vars: apply the Windows default set and verify both profiler
+	// families plus the Windows-pathed shared vars are present.
+	injectDefaultDotNetEnvVars(&pod.Spec.Containers[0], dotNetRuntimeWindows)
+	envMap := map[string]string{}
+	for _, e := range pod.Spec.Containers[0].Env {
+		envMap[e.Name] = e.Value
+	}
+	assert.Equal(t, "1", envMap[envDotNetCoreClrEnableProfiling])
+	assert.Equal(t, dotNetCoreClrProfilerID, envMap[envDotNetCoreClrProfiler])
+	assert.Equal(t, dotNetCoreClrProfilerWinPath, envMap[envDotNetCoreClrProfilerPath])
+	assert.Equal(t, "1", envMap[envDotNetCorEnableProfiling])
+	assert.Equal(t, dotNetCoreClrProfilerID, envMap[envDotNetCorProfiler])
+	assert.Equal(t, dotNetCoreClrProfilerWinPath, envMap[envDotNetCorProfilerPath])
+	assert.Equal(t, dotNetStartupHookWinPath, envMap[envDotNetStartupHook])
+	assert.Equal(t, dotNetAdditionalDepsWinPath, envMap[envDotNetAdditionalDeps])
+	assert.Equal(t, dotNetOTelAutoHomeWinPath, envMap[envDotNetOTelAutoHome])
+	assert.Equal(t, dotNetSharedStoreWinPath, envMap[envDotNetSharedStore])
+}
+
+// TestIsWindowsPod covers the auto-detection helper used to default the
+// runtime to win-x64 when a workload targets a Windows node pool but does
+// not set the otel-dotnet-auto-runtime annotation explicitly.
+func TestIsWindowsPod(t *testing.T) {
+	tests := []struct {
+		name string
+		pod  corev1.Pod
+		want bool
+	}{
+		{
+			name: "nodeSelector kubernetes.io/os=windows",
+			pod: corev1.Pod{Spec: corev1.PodSpec{
+				NodeSelector: map[string]string{"kubernetes.io/os": "windows"},
+			}},
+			want: true,
+		},
+		{
+			name: "nodeSelector kubernetes.io/os=linux",
+			pod: corev1.Pod{Spec: corev1.PodSpec{
+				NodeSelector: map[string]string{"kubernetes.io/os": "linux"},
+			}},
+			want: false,
+		},
+		{
+			name: "nodeAffinity In windows",
+			pod: corev1.Pod{Spec: corev1.PodSpec{
+				Affinity: &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+					RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+						NodeSelectorTerms: []corev1.NodeSelectorTerm{{
+							MatchExpressions: []corev1.NodeSelectorRequirement{{
+								Key:      "kubernetes.io/os",
+								Operator: corev1.NodeSelectorOpIn,
+								Values:   []string{"windows"},
+							}},
+						}},
+					},
+				}},
+			}},
+			want: true,
+		},
+		{
+			name: "no selector, no affinity",
+			pod:  corev1.Pod{},
+			want: false,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, isWindowsPod(tt.pod))
 		})
 	}
 }
